@@ -287,6 +287,71 @@ def render_node() -> str:
     return str(nodes[0])
 
 
+DISPLAY_MODES = ("gtk", "spice")
+SHARE_MOUNT = Path("/mnt/share")
+VIRTIOFSD = Path("/usr/lib/virtiofsd")
+
+
+def display_mode() -> str:
+    mode = os.environ.get("NEPTUNE_DISPLAY", "gtk").strip().lower() or "gtk"
+    if mode not in DISPLAY_MODES:
+        raise ValueError(
+            f"NEPTUNE_DISPLAY must be one of {', '.join(DISPLAY_MODES)}; found {mode!r}"
+        )
+    return mode
+
+
+def accelerated_display(mode: str, rendernode: str, spice_socket: Path) -> list[str]:
+    """QEMU display arguments for the accelerated VM.
+
+    "spice" renders headless and serves frames to remote-viewer over SPICE.
+    QEMU refreshes that path on a fixed 30 ms timer. "gtk" presents the guest
+    GL output in a local GTK window, which follows the host monitor's refresh
+    rate and reports it to the guest through the virtio-gpu EDID.
+    """
+    gpu = ["-device", "virtio-vga-gl,blob=true,venus=on,neptune=true,hostmem=4G,event_idx=on"]
+    if mode == "gtk":
+        return gpu + ["-display", "gtk,gl=on,zoom-to-fit=off"]
+    return gpu + [
+        "-display", f"egl-headless,rendernode={rendernode}",
+        "-spice", f"unix=on,addr={spice_socket},gl=off,disable-ticketing=on",
+    ]
+
+
+def share_arguments(tag: str, socket_path: Path, ram: str) -> list[str]:
+    """QEMU arguments for a virtiofs share. vhost-user needs shared guest RAM."""
+    return [
+        "-object", f"memory-backend-memfd,id=neptune-ram,size={ram},share=on",
+        "-machine", "memory-backend=neptune-ram",
+        "-chardev", f"socket,id=neptune-fs,path={socket_path}",
+        "-device", f"vhost-user-fs-pci,chardev=neptune-fs,tag={tag}",
+    ]
+
+
+def start_virtiofsd(paths: dict[str, Path]) -> tuple[subprocess.Popen[bytes], object]:
+    paths["fs_socket"].unlink(missing_ok=True)
+    log = paths["virtiofsd_log"].open("wb")
+    # The container's root user is the invoking host user under rootless
+    # Podman, so guest writes land with the host user's ownership. Podman's
+    # default capability set lacks MKNOD and DAC_READ_SEARCH, and file handles
+    # are not permitted rootless, so virtiofsd must not request either.
+    process = subprocess.Popen([
+        str(VIRTIOFSD),
+        f"--socket-path={paths['fs_socket']}",
+        f"--shared-dir={SHARE_MOUNT}",
+        "--sandbox=none",
+        "--cache=auto",
+        "--inode-file-handles=never",
+        "--modcaps=-mknod:-dac_read_search",
+    ], stdout=log, stderr=subprocess.STDOUT)
+    wait_for_socket(paths["fs_socket"], process)
+    time.sleep(0.5)
+    if process.poll() is not None:
+        log.close()
+        raise RuntimeError(f"virtiofsd exited during startup; see {paths['virtiofsd_log']}")
+    return process, log
+
+
 def start_vm(state_root: Path, state_file: Path) -> int:
     state = InstallState.load(state_file)
     # A SIGKILL or host crash can leave the persisted phase at "running" even
@@ -295,11 +360,18 @@ def start_vm(state_root: Path, state_file: Path) -> int:
     # to recover here.
     if state.phase not in {"installed", "stopped", "running"}:
         raise ValueError(f"accelerated start requires installed state, found {state.phase}")
+    mode = display_mode()
+    share_tag = os.environ.get("NEPTUNE_SHARE_TAG", "").strip()
+    if share_tag and not SHARE_MOUNT.is_dir():
+        raise ValueError(f"NEPTUNE_SHARE_TAG is set but {SHARE_MOUNT} is not mounted")
     paths = prepare_vm_files(state_root)
+    paths["fs_socket"] = paths["vm"] / "virtiofs.sock"
+    paths["virtiofsd_log"] = paths["logs"] / "virtiofsd.log"
     tpm_process: subprocess.Popen[bytes] | None = None
     qemu_process: subprocess.Popen[bytes] | None = None
     viewer_process: subprocess.Popen[bytes] | None = None
-    tpm_log = qemu_log = None
+    fs_process: subprocess.Popen[bytes] | None = None
+    tpm_log = qemu_log = fs_log = None
 
     def terminate(_signum: int, _frame: object) -> None:
         stop_process(qemu_process)
@@ -308,20 +380,26 @@ def start_vm(state_root: Path, state_file: Path) -> int:
     signal.signal(signal.SIGINT, terminate)
     try:
         tpm_process, tpm_log = start_tpm(paths)
-        arguments = common_qemu(paths) + [
-            "-device", "virtio-vga-gl,blob=true,venus=on,neptune=true,hostmem=4G,event_idx=on",
-            "-display", f"egl-headless,rendernode={render_node()}",
-            "-spice", f"unix=on,addr={paths['spice']},gl=off,disable-ticketing=on",
-        ]
+        arguments = common_qemu(paths) + accelerated_display(mode, render_node(), paths["spice"])
+        if share_tag:
+            fs_process, fs_log = start_virtiofsd(paths)
+            arguments += share_arguments(
+                share_tag, paths["fs_socket"], os.environ.get("NEPTUNE_RAM", "8G"),
+            )
         qemu_process, qemu_log = run_qemu(arguments, paths)
-        wait_for_socket(paths["spice"], qemu_process)
-        viewer = paths["vm"] / "viewer.vv"
-        viewer.write_text(f"[virt-viewer]\ntype=spice\nunix-path={paths['spice']}\n", encoding="utf-8")
-        try:
-            viewer_process = subprocess.Popen(["remote-viewer", str(viewer)])
-        except OSError as error:
-            print(f"Viewer could not start: {error}")
-        InstallState(phase="running", detail="Neptune acceleration active").save(state_file)
+        if mode == "spice":
+            wait_for_socket(paths["spice"], qemu_process)
+            viewer = paths["vm"] / "viewer.vv"
+            viewer.write_text(
+                f"[virt-viewer]\ntype=spice\nunix-path={paths['spice']}\n", encoding="utf-8",
+            )
+            try:
+                viewer_process = subprocess.Popen(["remote-viewer", str(viewer)])
+            except OSError as error:
+                print(f"Viewer could not start: {error}")
+        InstallState(
+            phase="running", detail=f"Neptune acceleration active ({mode} display)",
+        ).save(state_file)
         result = qemu_process.wait()
         if result:
             raise RuntimeError(f"QEMU exited with status {result}")
@@ -330,11 +408,11 @@ def start_vm(state_root: Path, state_file: Path) -> int:
     finally:
         stop_process(viewer_process)
         stop_process(qemu_process)
+        stop_process(fs_process)
         stop_process(tpm_process)
-        if qemu_log:
-            qemu_log.close()
-        if tpm_log:
-            tpm_log.close()
+        for log in (qemu_log, fs_log, tpm_log):
+            if log:
+                log.close()
 
 
 def shutdown_vm(state_root: Path) -> int:

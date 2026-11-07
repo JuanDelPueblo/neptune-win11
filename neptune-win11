@@ -171,6 +171,25 @@ run_container() {
     if [ -e /dev/udmabuf ]; then
         set -- "$@" --device /dev/udmabuf
     fi
+    for variable in NEPTUNE_CPUS NEPTUNE_RAM NEPTUNE_DISPLAY \
+                    NEPTUNE_PROGRESS_INTERVAL NEPTUNE_INSTALL_TIMEOUT; do
+        if eval "[ -n \"\${$variable+set}\" ]"; then
+            set -- "$@" -e "$variable"
+        fi
+    done
+    # Share ~/Public by default when it exists; NEPTUNE_SHARE_DIR= disables it.
+    if [ -z "${NEPTUNE_SHARE_DIR+set}" ] && [ -d "$HOME/Public" ]; then
+        NEPTUNE_SHARE_DIR=$HOME/Public
+    fi
+    if [ "$container_command" = start ] && [ -n "${NEPTUNE_SHARE_DIR:-}" ]; then
+        need realpath
+        share_path=$(realpath -e -- "$NEPTUNE_SHARE_DIR") \
+            || die "shared folder does not exist: $NEPTUNE_SHARE_DIR"
+        [ -d "$share_path" ] || die "shared folder is not a directory: $share_path"
+        [ "$share_path" != / ] || die 'refusing to share the root directory'
+        share_tag=${NEPTUNE_SHARE_TAG:-$(basename -- "$share_path")}
+        set -- "$@" -v "$share_path:/mnt/share:rw" -e "NEPTUNE_SHARE_TAG=$share_tag"
+    fi
     set -- "$@" -v "$state_dir:/var/lib/neptune:rw"
     if [ -n "$iso_path" ]; then
         set -- "$@" -v "$iso_path:/mnt/windows.iso:ro"

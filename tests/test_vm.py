@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -6,7 +7,13 @@ from unittest.mock import patch
 from neptune_win11 import vm
 from neptune_win11.media import GUEST_TOOLS_ISO
 from neptune_win11.state import InstallState
-from neptune_win11.vm import format_elapsed, install_windows
+from neptune_win11.vm import (
+    accelerated_display,
+    display_mode,
+    format_elapsed,
+    install_windows,
+    share_arguments,
+)
 
 
 class InstallMediaTest(unittest.TestCase):
@@ -64,6 +71,39 @@ class SeedTest(unittest.TestCase):
         self.files["failed.txt"] = "missing graphics disc".encode("utf-8-sig")
         with self.assertRaisesRegex(RuntimeError, "setup failed: missing graphics disc"):
             vm.installation_result(self.seed)
+
+
+class DisplayModeTest(unittest.TestCase):
+    def test_defaults_to_gtk(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(display_mode(), "gtk")
+
+    def test_share_arguments_use_shared_memory_and_tag(self) -> None:
+        arguments = share_arguments("Public", Path("/vm/virtiofs.sock"), "8G")
+        self.assertIn("memory-backend-memfd,id=neptune-ram,size=8G,share=on", arguments)
+        self.assertIn("memory-backend=neptune-ram", arguments)
+        self.assertIn("socket,id=neptune-fs,path=/vm/virtiofs.sock", arguments)
+        self.assertIn("vhost-user-fs-pci,chardev=neptune-fs,tag=Public", arguments)
+
+    def test_accepts_gtk_case_insensitively(self) -> None:
+        with patch.dict(os.environ, {"NEPTUNE_DISPLAY": " GTK "}):
+            self.assertEqual(display_mode(), "gtk")
+
+    def test_rejects_unknown_mode(self) -> None:
+        with patch.dict(os.environ, {"NEPTUNE_DISPLAY": "sdl"}):
+            with self.assertRaises(ValueError):
+                display_mode()
+
+    def test_spice_arguments_use_headless_render_node(self) -> None:
+        arguments = accelerated_display("spice", "/dev/dri/renderD128", Path("/s.sock"))
+        self.assertIn("egl-headless,rendernode=/dev/dri/renderD128", arguments)
+        self.assertIn("-spice", arguments)
+
+    def test_gtk_arguments_present_locally_without_spice(self) -> None:
+        arguments = accelerated_display("gtk", "/dev/dri/renderD128", Path("/s.sock"))
+        self.assertIn("gtk,gl=on,zoom-to-fit=off", arguments)
+        self.assertNotIn("-spice", arguments)
+        self.assertTrue(any(value.startswith("virtio-vga-gl,") for value in arguments))
 
 
 class VmProgressTest(unittest.TestCase):

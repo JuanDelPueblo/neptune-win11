@@ -166,16 +166,17 @@ creates a dynamically allocated 128 GiB disk at `vm/windows.qcow2`. The
 latest installation screenshot is saved to `logs/install-progress.ppm`
 under the same state directory.
 
-| Launcher variable | Default | Purpose |
+| Variable | Default | Purpose |
 | --- | --- | --- |
 | `NEPTUNE_STATE_DIR` | `$XDG_DATA_HOME/neptune-win11` | VM disk, firmware state, media and logs |
 | `NEPTUNE_CONTAINER_NAME` | `neptune-win11-vm` | Running VM container |
+| `NEPTUNE_CPUS` | `8` | VM virtual CPU count |
+| `NEPTUNE_RAM` | `8G` | VM memory |
+| `NEPTUNE_DISPLAY` | `gtk` | Display for `start`: `gtk` (local window that follows the host monitor's refresh rate) or `spice` (remote-viewer, fixed ~33 Hz refresh) |
+| `NEPTUNE_SHARE_DIR` | `~/Public` if it exists | Host folder shared with Windows over virtiofs during `start`; set it empty to disable sharing |
+| `NEPTUNE_SHARE_TAG` | folder name | virtiofs tag for the shared folder |
+| `NEPTUNE_PROGRESS_INTERVAL` | `30` | Install heartbeat interval in seconds |
 | `NEPTUNE_IMAGE` | `localhost/neptune-win11:dev` | Container image name |
-
-The container defaults to 8 virtual CPUs, 8 GiB of RAM and a 30-second
-progress interval. The launcher does not pass host values of
-`NEPTUNE_CPUS`, `NEPTUNE_RAM` or `NEPTUNE_PROGRESS_INTERVAL` into the
-container.
 
 ## Source revisions
 

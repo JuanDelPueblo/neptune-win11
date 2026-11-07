@@ -179,6 +179,7 @@ RUN pacman -Syu --noconfirm --needed \
       spice \
       swtpm \
       usbredir \
+      virtiofsd \
       virt-viewer \
       vulkan-icd-loader \
       vulkan-radeon \
